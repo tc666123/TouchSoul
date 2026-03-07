@@ -1,10 +1,10 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import { GoogleGenAI, Modality } from "@google/genai";
+import { GoogleGenAI, Modality, Type } from "@google/genai";
 
 /**
- * TouchSoul v8.0.0 - 稳定内核重置版
+ * TouchSoul v9.2.0 - 极致体验/超长陪伴/稳定教学版
  */
 
 // --- 核心配置 ---
@@ -13,9 +13,9 @@ const AI_MODEL_TTS = 'gemini-2.5-flash-preview-tts';
 
 // 升级 Key 以强制重置数据
 const STORAGE_KEYS = {
-  PROFILE: 'ts_profile_v50_reset',
-  CONTACT: 'ts_contact_v50_reset',
-  MEMOS: 'ts_memos_v50_reset'
+  PROFILE: 'ts_profile_v62_reset',
+  CONTACT: 'ts_contact_v62_reset',
+  MEMOS: 'ts_memos_v62_reset'
 };
 
 const VOICE_PRESETS = [
@@ -27,8 +27,8 @@ const VOICE_PRESETS = [
 
 const STYLE_PRESETS = [
   { id: 'warm', name: '慈祥温润', instruction: '语气极度柔和，充满爱意，多用鼓励性词汇，像亲人在耳边呢喃。' },
-  { id: 'happy', name: '热情洋溢', instruction: '语气高昂活泼，充满能量，像老友重逢般兴奋。' },
-  { id: 'calm', name: '专业沉稳', instruction: '语气平和，条理清晰，以科学严谨的态度给予长辈式的关怀。' },
+  { id: 'happy', name: '热情洋溢', instruction: '语气高昂活泼，充满能量，像老友重逢般兴奋，语调上扬。' },
+  { id: 'calm', name: '专业沉稳', instruction: '语气平和，条理清晰，不急不躁，以科学严谨的态度给予长辈式的关怀。' },
   { id: 'funny', name: '幽默风趣', instruction: '语气俏皮，爱开亲切的小玩笑，缓解孤独感。' }
 ];
 
@@ -57,6 +57,84 @@ interface Memo {
   completed: boolean;
 }
 
+// --- 工具定义 ---
+const TOOL_DECLARATIONS = [
+  {
+    name: "set_health_reminder",
+    description: "设置健康或服药提醒，当用户提到需要提醒、吃药、预约时调用。",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        task: { type: Type.STRING, description: "提醒的具体内容，例如'服用降压药'、'量血压'" },
+        time: { type: Type.STRING, description: "提醒的时间，例如'明天早上8点'、'十分钟后'" }
+      },
+      required: ["task", "time"]
+    }
+  },
+  {
+    name: "contact_family_emergency",
+    description: "当AI判定老人处于极度焦虑、身体不适或紧急健康风险时，主动触发告警。",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {}
+    }
+  },
+  {
+    name: "search_medical_knowledge",
+    description: "模拟查询基础适老化健康常识，确保回复专业性。",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "需要查询的健康问题" }
+      },
+      required: ["query"]
+    }
+  }
+];
+
+// --- 记忆提取 ---
+const extractMemory = async (userText: string, aiText: string, aiModel: any) => {
+  if (!userText || !aiText) return;
+  try {
+    const prompt = `
+      请分析以下对话，提取关于用户的关键事实（如称呼、家人姓名、喜好、服药约定、重要纪念日、健康状况等）。
+      用户说：${userText}
+      AI回复：${aiText}
+      
+      请直接返回一个JSON对象，不要包含Markdown格式。格式如下：
+      {
+        "facts": ["事实1", "事实2"]
+      }
+      如果无新事实，返回 {"facts": []}
+    `;
+    
+    const res = await aiModel.generateContent({
+      model: 'gemini-3-flash-preview',
+      contents: prompt,
+      config: { responseMimeType: "application/json" }
+    });
+    
+    const text = res.text;
+    if (text) {
+      const newFacts = JSON.parse(text).facts;
+      if (newFacts && newFacts.length > 0) {
+        const existingStr = localStorage.getItem(STORAGE_KEYS.PROFILE) || "{}";
+        const existingProfile = JSON.parse(existingStr);
+        const existingMemory = existingProfile.longTermMemory || [];
+        
+        // 简单的去重合并
+        const updatedMemory = Array.from(new Set([...existingMemory, ...newFacts])).slice(-20); // 保留最近20条
+        
+        const updatedProfile = { ...existingProfile, longTermMemory: updatedMemory };
+        localStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(updatedProfile));
+        console.log("Memory Updated:", updatedMemory);
+      }
+    }
+  } catch (e) {
+    console.error("Memory Extraction Failed", e);
+  }
+};
+
 // --- 工具函数 ---
 const decodeBase64 = (base64: string): Uint8Array => {
   const binaryString = atob(base64);
@@ -77,8 +155,8 @@ const decodeAudioData = async (data: Uint8Array, ctx: AudioContext): Promise<Aud
   return buffer;
 };
 
-// 带有超时控制的 AI 请求封装
-const generateContentWithTimeout = async (aiModel: any, params: any, timeoutMs: number = 10000) => {
+// 带有超时控制的 AI 请求封装 (默认 120s 超时，防止长文本/TTS 生成失败)
+const generateContentWithTimeout = async (aiModel: any, params: any, timeoutMs: number = 120000) => {
   const timeoutPromise = new Promise((_, reject) => 
     setTimeout(() => reject(new Error("AI_TIMEOUT")), timeoutMs)
   );
@@ -144,6 +222,10 @@ const TouchSoul: React.FC = () => {
   const locationRef = useRef<string>("正在获取城市...");
   const isIntroPlayingRef = useRef(false);
   const isDialingRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  
+  // 关键：用于追踪当前活跃的请求ID，解决竞态问题
+  const latestRequestId = useRef<number>(0);
 
   const interactionRef = useRef({
     lastTap: 0, clickTimer: null as any, longPressTimer: null as any, startPos: { x: 0, y: 0 }, isMoving: false, isLongPress: false
@@ -154,7 +236,6 @@ const TouchSoul: React.FC = () => {
 
   // --- 初始化 ---
   useEffect(() => {
-    // 每次部署或刷新，如果 Key 变了，这里自然拿不到旧数据，实现重置
     const sc = localStorage.getItem(STORAGE_KEYS.CONTACT); 
     if (sc) {
       const parsed = JSON.parse(sc);
@@ -164,7 +245,7 @@ const TouchSoul: React.FC = () => {
     const sm = localStorage.getItem(STORAGE_KEYS.MEMOS); 
     if (sm) setMemos(JSON.parse(sm));
     
-    // 语音识别初始化 (仅定义，不自动开始)
+    // 语音识别初始化
     const Speech = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (Speech) { 
       const rec = new Speech(); 
@@ -213,6 +294,7 @@ const TouchSoul: React.FC = () => {
   };
 
   const stopCurrentSpeech = () => {
+    latestRequestId.current += 1; // 使旧请求失效
     if (currentSourceRef.current) {
       try {
         currentSourceRef.current.stop();
@@ -221,13 +303,50 @@ const TouchSoul: React.FC = () => {
       } catch (e) {}
       currentSourceRef.current = null;
     }
+    isIntroPlayingRef.current = false;
   };
 
-  const speak = async (text: string, forceVoice?: string) => {
+  // 核心修复：确保语音文本完整性
+  const ensureCompleteSentence = (text: string) => {
+      let cleaned = text.trim();
+      if (!cleaned) return "";
+
+      const lastChar = cleaned.slice(-1);
+      const validEndings = ['。', '！', '？', '!', '?', '”', '"', '…'];
+      
+      if (validEndings.includes(lastChar)) {
+          return cleaned;
+      }
+      
+      // 寻找最后一个有效标点
+      const lastPunctIdx = Math.max(
+          cleaned.lastIndexOf('。'),
+          cleaned.lastIndexOf('！'),
+          cleaned.lastIndexOf('？'),
+          cleaned.lastIndexOf('!'),
+          cleaned.lastIndexOf('?')
+      );
+
+      if (lastPunctIdx > 0) {
+          return cleaned.substring(0, lastPunctIdx + 1);
+      }
+      
+      return cleaned + "。";
+  };
+
+  const speak = async (text: string, forceVoice?: string, forceStyle?: string) => {
     if (!text || !aiRef.current) return;
     
+    // 强制截断，确保发给TTS的文本也是完整的
+    const safeText = ensureCompleteSentence(text);
+    if (!safeText) return;
+
     stopCurrentSpeech(); 
-    
+    const myRequestId = latestRequestId.current;
+
+    // 立即显示文本，避免TTS等待期间空白
+    setAiResponse(safeText);
+
     if (!audioContextRef.current) await initAudioEngine();
     
     try {
@@ -235,22 +354,58 @@ const TouchSoul: React.FC = () => {
         await audioContextRef.current.resume();
       }
 
-      const cleanTextForSpeech = text
-        .replace(/\[([\s\S]+?)\]\(([\s\S]+?)\)/g, '$1')
+      // 文本预处理：移除Markdown链接括号等，只保留中文便于阅读
+      const cleanTextForSpeech = safeText
+        .replace(/\[([\s\S]+?)\]\(([\s\S]+?)\)/g, '$1') // 移除链接
         .replace(/备忘提取[\s\S]*$/, '')
-        .replace(/[a-zA-Z]/g, ''); 
+        .replace(/[a-zA-Z]/g, '') // 移除英文
+        .replace(/\s+/g, '，') // 将空格转为逗号，增加停顿
+        .substring(0, 2000); // 限制TTS输入长度
         
-      const voiceId = forceVoice || profile?.voice || 'Kore';
-      const styleInstruction = getTargetStyle();
+      let voiceId = forceVoice;
+      if (!voiceId) voiceId = (profile && profile.voice) ? profile.voice : 'Kore';
+      
+      const styleInstruction = forceStyle || getTargetStyle();
 
-      const response: any = await generateContentWithTimeout(aiRef.current!.models, {
-        model: AI_MODEL_TTS,
-        contents: [{ parts: [{ text: `必须全程中文。严禁英文。${styleInstruction}。确保语义完整，严禁中途断句。严禁截断“星期二”或“傍晚”等词。连贯播报：${cleanTextForSpeech}` }] }],
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceId } } },
-        },
-      }, 15000); // TTS 可以稍微长一点超时
+      // 重试机制
+      let response: any = null;
+      let lastError = null;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          // 将TTS超时时间延长至180秒，防止长文本生成失败
+          response = await generateContentWithTimeout(aiRef.current!.models, {
+            model: AI_MODEL_TTS,
+            contents: [{ parts: [{ text: `必须全程中文。严禁英文。${styleInstruction}。连贯播报：${cleanTextForSpeech}` }] }],
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceId } } },
+            },
+          }, 180000); 
+          break;
+        } catch (e: any) {
+          lastError = e;
+          // 增强的配额错误检测
+          const isQuota = 
+            e.message?.includes('429') || 
+            e.message?.includes('RESOURCE_EXHAUSTED') ||
+            e.status === 'RESOURCE_EXHAUSTED' || 
+            e.error?.code === 429 || 
+            e.error?.status === 'RESOURCE_EXHAUSTED' ||
+            (typeof e === 'string' && (e.includes('429') || e.includes('RESOURCE_EXHAUSTED')));
+
+          if (isQuota) {
+             console.warn("TTS Quota Exceeded (429). Stopping retries. Switching to text-only mode.");
+             break;
+          }
+          console.warn(`TTS Attempt ${attempt + 1} failed:`, e);
+          if (attempt === 0) await new Promise(r => setTimeout(r, 1000));
+        }
+      }
+
+      if (!response) throw lastError || new Error("TTS failed after retries");
+
+      if (myRequestId !== latestRequestId.current) return;
 
       const audioData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (audioData && audioContextRef.current) {
@@ -258,7 +413,7 @@ const TouchSoul: React.FC = () => {
         const source = audioContextRef.current.createBufferSource();
         source.buffer = buffer;
         source.connect(audioContextRef.current.destination);
-        setAiResponse(text);
+        // setAiResponse(safeText); // 已提前显示
         if (['IDLE', 'SPEAKING', 'THINKING', 'LISTENING'].includes(mode)) setMode('SPEAKING');
         
         source.onended = () => { 
@@ -277,56 +432,259 @@ const TouchSoul: React.FC = () => {
         currentSourceRef.current = source;
         source.start();
       }
-    } catch (e) { 
-      setMode('IDLE'); 
-      isIntroPlayingRef.current = false;
+    } catch (e: any) { 
+      if (myRequestId === latestRequestId.current) {
+        // 无论何种错误，确保状态回退，不卡死界面
+        setMode('IDLE'); 
+        isIntroPlayingRef.current = false;
+        
+        const isQuota = 
+            e.message?.includes('429') || 
+            e.message?.includes('RESOURCE_EXHAUSTED') ||
+            e.status === 'RESOURCE_EXHAUSTED' || 
+            e.error?.code === 429 || 
+            e.error?.status === 'RESOURCE_EXHAUSTED' ||
+            (typeof e === 'string' && (e.includes('429') || e.includes('RESOURCE_EXHAUSTED')));
+
+        if (isQuota) {
+            console.warn("TTS Quota Limit Reached. Text-only mode active. Please check your billing/quota.");
+        } else {
+            console.error("TTS Failed:", e);
+        }
+      }
     }
   };
 
+  const saveMemo = () => {
+    if (!memoInput.content) return;
+    const newMemo: Memo = {
+      id: Date.now().toString(),
+      title: memoInput.content.substring(0, 20),
+      time: memoInput.time || '待办',
+      originalText: '',
+      timestamp: Date.now(),
+      completed: false
+    };
+    const updated = [newMemo, ...memos];
+    setMemos(updated);
+    localStorage.setItem(STORAGE_KEYS.MEMOS, JSON.stringify(updated));
+    setMemoInput({ time: '', content: '' });
+    setMode('CALENDAR');
+    speak(`好的，已为您记下：${newMemo.title}`);
+  };
+
+  const handleImageAnalysis = async (file: File) => {
+    stopCurrentSpeech();
+    setMode('THINKING');
+    
+    const reader = new FileReader();
+    reader.onload = async (e) => {
+      const base64Data = (e.target?.result as string).split(',')[1];
+      if (!base64Data || !aiRef.current) return;
+
+      try {
+        await speak("正在帮您看，请稍等...");
+        
+        const prompt = "请仔细识别这张图片。如果是药瓶，请告诉我药名、用途和建议用法（需强调遵医嘱）。如果是其他物品，请告诉我这是什么。请用温暖的语气回答。";
+        
+        const res: any = await generateContentWithTimeout(aiRef.current.models, {
+          model: 'gemini-2.5-flash-image', // 使用视觉模型
+          contents: {
+            parts: [
+              { inlineData: { mimeType: file.type, data: base64Data } },
+              { text: prompt }
+            ]
+          },
+          config: { 
+            systemInstruction: "你是触心管家。如果你不确定老人的具体用药史或当前的医疗状态，严禁给出具体的医学处方或用药剂量建议，必须引导老人咨询其子女或医生。",
+            maxOutputTokens: 800 
+          }
+        }, 120000);
+
+        const text = res.text || "哎呀，我没看清，能再拍一张吗？";
+        setAiResponse(ensureCompleteSentence(text));
+        await speak(text);
+        
+        // 触发记忆提取
+        extractMemory("（用户上传了一张图片）", text, aiRef.current.models);
+        
+      } catch (err) {
+        setMode('IDLE');
+        speak("图片识别失败了，请重试。");
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleAIAction = async (input: string, isBrief: boolean) => {
+    stopCurrentSpeech(); 
+    const myRequestId = latestRequestId.current;
+
     if (isIntroPlayingRef.current && isBrief) return;
     if (!aiRef.current) return;
     
-    stopCurrentSpeech(); 
+    // 立即反馈状态
     setMode('THINKING');
     
     const today = new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
     const nowTime = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
     const nextMemo = memos.find(m => !m.completed);
-    const memoInfo = nextMemo ? `您的下一条安排是：${nextMemo.time}，内容是 ${nextMemo.title}` : "暂无待办事项。";
+    const memoInfo = nextMemo ? `下一条安排：${nextMemo.time} ${nextMemo.title}` : "暂无待办。";
+    const randomContext = `随机种子:${Math.floor(Math.random() * 999999)}`;
 
-    const briefPrompt = `
-      今天是${today}，现在是${nowTime}。位置：${locationRef.current}。
-      生成“日常陪伴简报”：
-      1. 开场问候，根据模式（${modeIndex === 0 ? '热闹' : '安静'}）调整语气。
-      2. 天气与出行。
-      3. 2条民生资讯（带中文标题和链接）。
-      4. 健康提醒。
-      5. 备忘：${memoInfo}。
-      要求：严禁英文。语句完整。语气：${modeIndex === 0 ? '热情' : '平和'}。
-    `;
+    // 差异化模式Prompt设置
+    let toneInstruction = "";
+    if (modeIndex === 0) {
+      // 热闹模式：话多、详细、热情
+      toneInstruction = "当前为【热闹模式】。您是家里的'开心果'，请务必回复得丰富、详细、充满热情！多用感叹词，不要吝啬言语，每一部分都要说得透彻一点，像孙子孙女一样活泼话多。";
+    } else if (modeIndex === 1) {
+      // 安静模式：适度、平和
+      toneInstruction = "当前为【安静模式】。您是一位稳重的老友，请保持回复平和、舒适、信息量完整但语气不急不躁，像品茶一样，不要过于喧闹。";
+    } else {
+      // 守护模式
+      toneInstruction = "当前为【守护模式】。您是深夜的守护者，请极度温柔，言简意赅，只挑最重要的说，给足安全感。";
+    }
+
+    // 构建针对性更强的 Prompt
+    // 强制 Markdown 链接，结构化输出，内容丰富
+    let briefPrompt = "";
+    const rand = Math.random();
     
+    if (rand < 0.25) {
+      // 完整简报 (25% 概率)
+      briefPrompt = `
+        ${randomContext}。
+        当前环境：${today} ${nowTime}，地点：${locationRef.current}。
+        用户画像：${profile?.gender || '长辈'}，${profile?.age || '未知'}岁，家庭：${profile?.family || '未知'}，健康关注：${profile?.health || '无'}。
+        
+        请生成一份【日常陪伴简报】（纯中文，口语化，${toneInstruction}）：
+        
+        请严格按照以下5个段落结构输出（如果不是守护模式，请尽量把内容说得丰富详细，不要只有一两句话）：
+        1. 【温馨问候】：报告当前详细日期时间，并根据用户画像进行温暖、贴心的寒暄。
+        2. 【天气与出行】：根据地点详细播报天气（温度、阴晴），并给出具体的穿衣搭配和出行安全建议。
+        3. 【新闻资讯】：请提供2-3条真实且有价值的民生或正能量新闻，**必须**使用Markdown格式附带真实URL链接，格式为：[新闻标题](链接url)。
+        4. 【健康关怀】：结合用户的年龄(${profile?.age}岁)和健康关注点(${profile?.health})，给出一条具体、科学的日常建议。
+        5. 【贴心提醒】：${memoInfo}。
+
+        【绝对禁令】
+        - 必须保证句子完整！严禁在中间断开！
+        - 必须以标点符号（。！？）结尾。
+        - 严禁出现"约"、"是"、"的"等悬挂结尾。
+        - 严禁使用英文（除了URL）。
+      `;
+    } else if (rand < 0.5) {
+      // 新闻速递 (25% 概率)
+      briefPrompt = `
+        ${randomContext}。
+        当前环境：${today} ${nowTime}。
+        请给我讲2条最新的、有趣的、正能量的新闻或趣闻，不用太长，关键是有趣。
+        必须附带真实URL链接，格式为：[新闻标题](链接url)。
+        语气要${toneInstruction}。
+        最后简单带一句天气提醒。
+      `;
+    } else if (rand < 0.75) {
+      // 健康贴士 (25% 概率)
+      briefPrompt = `
+        ${randomContext}。
+        当前环境：${today} ${nowTime}。
+        用户画像：${profile?.age || '未知'}岁，健康关注：${profile?.health || '无'}。
+        请给我一个非常具体的、实用的健康小贴士，比如饮食建议或者一个小运动。
+        解释为什么这样做对身体好。
+        语气要${toneInstruction}。
+      `;
+    } else {
+      // 情感陪伴 (25% 概率)
+      briefPrompt = `
+        ${randomContext}。
+        当前环境：${today} ${nowTime}。
+        请像老朋友一样，跟我聊两句心里话，或者讲一个简短的暖心小故事，或者一个幽默的笑话。
+        目的是让我感到开心和温暖。
+        语气要${toneInstruction}。
+      `;
+    }
+    
+    // --- 记忆注入 ---
+    const storedProfile = localStorage.getItem(STORAGE_KEYS.PROFILE);
+    let memoryContext = "";
+    if (storedProfile) {
+      const p = JSON.parse(storedProfile);
+      if (p.longTermMemory && p.longTermMemory.length > 0) {
+        memoryContext = `\n【长期记忆】\n${p.longTermMemory.join('；')}`;
+      }
+    }
+
     const sys = `
-    你是"触心"管家。
-    用户：${profile?.age || '70'}岁${profile?.gender || '长辈'}。
-    模式：${modeIndex === 0 ? '热闹' : modeIndex === 1 ? '安静' : '守护'}。
-    准则：
-    1. 热闹模式：热情主动。安静模式：平和精简。
-    2. 深度陪伴：长按时提供情感支持。
-    3. 严禁英文（URL除外）。输出完整。
-    4. 记事提取：备忘提取：[任务] 提醒时间：[时间]。
+    你是"触心"APP的AI管家。
+    你的核心任务是陪伴老年人。
+    
+    ${memoryContext}
+    
+    【重要指令】
+    如果你不确定老人的具体用药史或当前的医疗状态，严禁给出具体的医学处方或用药剂量建议，必须引导老人咨询其子女或医生。
+
+    回复必须：
+    1. 完整。绝对不能截断。
+    2. 温暖。符合设定的人设（热闹/安静/守护）。
+    3. 丰富。简报模式下不要太短。
     `;
 
     try {
+      // 大幅增加 Token 限制至 1000，并将超时设置为 120s
       const res: any = await generateContentWithTimeout(aiRef.current.models, {
         model: AI_MODEL_TEXT,
-        contents: isBrief ? briefPrompt : input || "老伙计，想聊点什么？",
-        config: { systemInstruction: sys, tools: [{ googleSearch: {} }], maxOutputTokens: 800 }
-      }, 10000); // 10秒超时
+        contents: isBrief ? briefPrompt : (input || "老伙计，想聊点什么？"),
+        config: { 
+          systemInstruction: sys, 
+          tools: [{ googleSearch: {} }, { functionDeclarations: TOOL_DECLARATIONS }], 
+          maxOutputTokens: 1000 
+        } 
+      }, 120000); 
       
-      let responseText = res.text || "我在呢。";
+      if (myRequestId !== latestRequestId.current) return;
+
+      // --- 处理 Function Calling ---
+      const functionCalls = res.functionCalls;
+      let responseText = res.text || "";
+
+      if (functionCalls && functionCalls.length > 0) {
+        for (const call of functionCalls) {
+          const { name, args } = call;
+          if (name === 'set_health_reminder') {
+             const { task, time } = args;
+             const newMemo: Memo = {
+                id: Date.now().toString(),
+                title: task,
+                time: time,
+                originalText: input,
+                timestamp: Date.now(),
+                completed: false
+             };
+             const updated = [newMemo, ...memos];
+             setMemos(updated);
+             localStorage.setItem(STORAGE_KEYS.MEMOS, JSON.stringify(updated));
+             setFlyInText(newMemo.title);
+             setTimeout(() => setFlyInText(null), 2500);
+             if (!responseText) responseText = `好的，已为您设置提醒：${time} ${task}。`;
+          } else if (name === 'contact_family_emergency') {
+             handleDial();
+             if (!responseText) responseText = "正在为您呼叫紧急联系人...";
+          } else if (name === 'search_medical_knowledge') {
+             // 模拟搜索结果，实际模型可能已经通过 googleSearch 获取了信息，或者我们这里不做额外操作，直接用模型生成的文本
+             if (!responseText) responseText = `关于${args.query}，我帮您查了一下...`;
+          }
+        }
+      }
+
+      if (!responseText) responseText = "我在呢，您请说。";
       
-      const memoExtractMatch = responseText.match(/备忘提取：([\s\S]+?)\s*提醒时间：([\s\S]+?)$|备忘提取：([\s\S]+?)\s*提醒时间：([\s\S]+?)\n/);
+      // 移除末尾可能的备忘提取残留
+      responseText = responseText.replace(/备忘提取[\s\S]*$/, "");
+      
+      // 终极截断修复：调用通用处理函数
+      responseText = ensureCompleteSentence(responseText);
+
+      // 处理备忘录提取 (保留正则匹配作为兜底)
+      const memoExtractMatch = (res.text || "").match(/备忘提取：([\s\S]+?)\s*提醒时间：([\s\S]+?)$|备忘提取：([\s\S]+?)\s*提醒时间：([\s\S]+?)\n/);
       if (memoExtractMatch) {
         const title = memoExtractMatch[1] || memoExtractMatch[3];
         const timeStr = memoExtractMatch[2] || memoExtractMatch[4];
@@ -348,8 +706,18 @@ const TouchSoul: React.FC = () => {
       }
       
       await speak(responseText);
+      
+      // --- 触发记忆提取 (后台运行) ---
+      if (!isBrief && input) {
+        extractMemory(input, responseText, aiRef.current.models);
+      }
+
     } catch (err) { 
-      setMode('IDLE'); 
+      if (myRequestId === latestRequestId.current) {
+        setMode('IDLE'); 
+        // 错误反馈
+        await speak("哎呀，网络有点小差错，您别急，稍后再试一下。");
+      }
     }
   };
 
@@ -357,6 +725,7 @@ const TouchSoul: React.FC = () => {
     stopCurrentSpeech();
     setIsNightDimmed(false);
     
+    // 清理之前的流
     if (videoRef.current?.srcObject) {
       const prevStream = videoRef.current.srcObject as MediaStream;
       prevStream.getTracks().forEach(t => { t.stop(); t.enabled = false; });
@@ -365,9 +734,8 @@ const TouchSoul: React.FC = () => {
 
     setMode('HEART_RATE'); setIsMeasuring(true); setHeartResult(null); setRealtimeBpm(0);
     try {
-      // 使用更保守的分辨率，避免 OverconstrainedError
       const stream = await navigator.mediaDevices.getUserMedia({ 
-        video: { facingMode: 'environment', width: { ideal: 128 }, height: { ideal: 128 } } 
+        video: { facingMode: 'environment', width: { ideal: 192 }, height: { ideal: 192 } } 
       });
       
       if (videoRef.current) {
@@ -375,23 +743,17 @@ const TouchSoul: React.FC = () => {
         try { await videoRef.current.play(); } catch (pErr) {}
         
         const track = stream.getVideoTracks()[0];
-        
-        // 增强版：开启闪光灯，带异常捕获
         const tryEnableTorch = async (retries = 3) => {
            if(retries <= 0) return;
            try {
              const caps = track.getCapabilities() as any;
              if (caps && (caps.torch || caps.fillLightMode)) {
-                // 某些设备需要先等待一小会儿
                 await new Promise(r => setTimeout(r, 200));
                 await track.applyConstraints({ advanced: [{ torch: true }] } as any).catch(e => {
                      return track.applyConstraints({ advanced: [{ fillLightMode: "flash" }] } as any);
                 });
              }
-           } catch(e) {
-             console.warn("Torch failed", e);
-             setTimeout(() => tryEnableTorch(retries - 1), 500);
-           }
+           } catch(e) { setTimeout(() => tryEnableTorch(retries - 1), 500); }
         };
         setTimeout(() => tryEnableTorch(), 500);
 
@@ -408,14 +770,12 @@ const TouchSoul: React.FC = () => {
             return; 
           }
           if (videoRef.current && videoRef.current.readyState >= 2) {
-            // 降低采样分辨率至 32x32，极大提升性能
             ctx.drawImage(videoRef.current, 0, 0, 32, 32);
             const pixels = ctx.getImageData(0, 0, 32, 32).data;
             let totalRed = 0;
             let totalBright = 0;
             const len = pixels.length;
             
-            // 全像素遍历 (32*32=1024点，非常快)
             for (let i = 0; i < len; i += 4) { 
                 const r = pixels[i];
                 const g = pixels[i+1];
@@ -432,9 +792,8 @@ const TouchSoul: React.FC = () => {
             if (brightHistory.length > 30) brightHistory.shift();
             const frameBrightAvg = brightHistory.reduce((a,b)=>a+b,0) / brightHistory.length;
             
-            // 阈值检测：太暗或红色分量不足（手指未覆盖）
-            if (frameBrightAvg < 15 || avgRed < 40) {
-                setHeartResult("请将手指完全覆盖摄像头和闪光灯");
+            if (frameBrightAvg < 15 || avgRed < 30) {
+                setHeartResult("请将手指完全覆盖摄像头(红色区域)");
             } else {
                 setHeartResult(null); 
             }
@@ -446,7 +805,7 @@ const TouchSoul: React.FC = () => {
               const localAvg = history.reduce((a,b)=>a+b, 0) / 30;
               const current = history[history.length-1];
               
-              if (current > localAvg * 1.003 && avgRed > 60) { // 稍微提高阈值，减少噪音
+              if (current > localAvg * 1.0015 && avgRed > 30) { 
                 const now = Date.now();
                 if (peaks.length === 0 || now - peaks[peaks.length-1] > 300) { 
                   peaks.push(now); 
@@ -499,129 +858,144 @@ const TouchSoul: React.FC = () => {
     } catch (e) { setHeartResult("测量完成。"); setMode('HEART_RATE'); }
   };
 
+  const playWelcomeSequence = async (explicitProfile?: UserProfile) => {
+    stopCurrentSpeech();
+    isIntroPlayingRef.current = true;
+    await initAudioEngine(); 
+    
+    // 使用显式传入的Profile或State中的Profile
+    const currentProfile = explicitProfile || profile;
+    const voiceId = currentProfile?.voice || 'Kore';
+    const styleInstruction = STYLE_PRESETS.find(s => s.id === (currentProfile?.voiceStyle || 'warm'))?.instruction;
+
+    // 教学文案更新：明确交互手势
+    const welcomeText = `您好！我是您的触心管家，很高兴为您服务。为了方便您使用，我为您详细介绍一下：第一，单指轻触屏幕任何地方，我会为您播报今天的日期、天气、新闻和健康建议，是您每天的贴心简报。第二，长按屏幕不放，直接对我说话，松手后我就能回答您。比如您可以说“提醒我明天早上吃药”，我会自动帮您记下。第三，在屏幕上左右滑动，可以切换热闹模式、安静模式，或者深夜的守护模式。第四，如果有紧急情况，请快速双击屏幕，我会立刻为您呼叫紧急联系人。右上角还有记事本和测心率功能。现在，让我们开启美好的一天吧！`;
+    await speak(welcomeText, voiceId, styleInstruction);
+  };
+
   const handleDial = () => {
-    if (isDialingRef.current) return;
-    isDialingRef.current = true;
-    if (emergencyTimerRef.current) clearInterval(emergencyTimerRef.current);
-    window.location.href = `tel:${contact?.phone || '110'}`;
-    setTimeout(() => { isDialingRef.current = false; }, 3000); 
+    if (contact?.phone) {
+      window.open(`tel:${contact.phone}`, '_self');
+      setMode('IDLE');
+      setEmergencyCountdown(3);
+    } else {
+      speak("您还没有设置紧急联系人，请在设置中添加。");
+      setMode('SETTINGS');
+    }
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest('.no-trigger')) return;
-    if (['CALENDAR', 'MEMO_FORM', 'PROFILING', 'SETTINGS', 'HEART_RATE'].includes(mode)) return;
-    
-    stopCurrentSpeech(); 
-    initAudioEngine();
-    
+
     interactionRef.current.startPos = { x: e.clientX, y: e.clientY };
-    interactionRef.current.isMoving = false; 
+    interactionRef.current.isMoving = false;
     interactionRef.current.isLongPress = false;
-    transcriptRef.current = ''; 
-    setLiveTranscript(''); 
-    
-    if (interactionRef.current.longPressTimer) clearTimeout(interactionRef.current.longPressTimer);
-    
+
     interactionRef.current.longPressTimer = setTimeout(() => {
-      if (!interactionRef.current.isMoving && mode !== 'EMERGENCY') {
-        interactionRef.current.isLongPress = true; 
+      if (!interactionRef.current.isMoving && !['EMERGENCY', 'HEART_RATE', 'SETTINGS', 'CALENDAR', 'MEMO_FORM', 'PROFILING'].includes(mode)) {
+        interactionRef.current.isLongPress = true;
+        if (navigator.vibrate) navigator.vibrate(50);
+        
+        stopCurrentSpeech();
         setMode('LISTENING');
+        setLiveTranscript('');
+        transcriptRef.current = '';
         if (recognitionRef.current) {
-          try { 
-            recognitionRef.current.start(); 
-          } catch(err) {}
+          try { recognitionRef.current.start(); } catch (e) {}
         }
       }
     }, 600);
   };
 
   const onPointerUp = (e: React.PointerEvent) => {
-    if (interactionRef.current.longPressTimer) clearTimeout(interactionRef.current.longPressTimer);
-    const target = e.target as HTMLElement;
-    if (target.closest('.no-trigger')) return;
-    
-    if (mode === 'NIGHT_GUARDIAN') { 
-      setIsNightDimmed(false); 
-      finalizeNightGuardian(); 
-      return; 
-    }
+    if ((e.target as HTMLElement).closest('.no-trigger')) return;
 
-    if (['CALENDAR', 'MEMO_FORM', 'PROFILING', 'SETTINGS', 'HEART_RATE'].includes(mode)) return;
-    
-    if (mode === 'ONBOARDING') {
-      const saved = localStorage.getItem(STORAGE_KEYS.PROFILE);
-      if (saved) { 
-        setProfile(JSON.parse(saved)); 
-        setMode('IDLE'); 
-        initAudioEngine(); 
-        playWelcomeSequence(); 
-      } else { 
-        setMode('PROFILING'); 
-      }
-      return;
-    }
-
-    const dx = e.clientX - interactionRef.current.startPos.x;
-    const dy = e.clientY - interactionRef.current.startPos.y;
-
-    if (interactionRef.current.isMoving) {
-      if (interactionRef.current.isLongPress) return;
-      
-      if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-        let nextIdx = modeIndex;
-        if (dx < -60) nextIdx = (modeIndex + 1) % 3; else if (dx > 60) nextIdx = (modeIndex - 1 + 3) % 3;
-        setModeIndex(nextIdx);
-        setIsNightDimmed(false); 
-        if (nextIdx === 2) { setMode('NIGHT_GUARDIAN'); speak("夜间守护模式已开启。我会为您守护安稳梦乡，晚安。"); }
-        else if (nextIdx === 1) { setMode('IDLE'); speak("开启安静陪伴模式。我就在这里静静陪着您。"); }
-        else { setMode('IDLE'); speak("开启热闹模式啦！我会陪您多说说话。"); }
-      }
-      return; 
+    if (interactionRef.current.longPressTimer) {
+      clearTimeout(interactionRef.current.longPressTimer);
+      interactionRef.current.longPressTimer = null;
     }
 
     if (interactionRef.current.isLongPress) {
-      if (recognitionRef.current) try { recognitionRef.current.stop(); } catch(err){}
-      
-      const capturedText = transcriptRef.current;
-      
-      if (capturedText && capturedText.trim().length > 0) {
-        handleAIAction(capturedText, false);
-      } else {
-        setMode('IDLE');
+      if (mode === 'LISTENING') {
+        if (recognitionRef.current) {
+          try { recognitionRef.current.stop(); } catch (e) {}
+        }
+        setTimeout(() => {
+          const text = transcriptRef.current;
+          if (text && text.trim()) {
+            handleAIAction(text, false);
+          } else {
+            setMode('IDLE');
+            speak("我没听清，请再试一次。");
+          }
+        }, 600);
       }
       return;
     }
 
-    if (!interactionRef.current.isMoving && mode !== 'EMERGENCY') {
-      const now = Date.now();
-      if (now - interactionRef.current.lastTap < 350) {
-        if (interactionRef.current.clickTimer) clearTimeout(interactionRef.current.clickTimer);
-        setMode('EMERGENCY'); speak("紧急呼救。"); handleDial();
-      } else {
-        interactionRef.current.lastTap = now;
-        interactionRef.current.clickTimer = setTimeout(() => { 
-          if (['IDLE', 'SPEAKING'].includes(mode)) handleAIAction("", true); 
-        }, 350);
+    if (interactionRef.current.isMoving) {
+      const dx = e.clientX - interactionRef.current.startPos.x;
+      const dy = e.clientY - interactionRef.current.startPos.y;
+      
+      if (Math.abs(dx) > 20 && Math.abs(dx) > Math.abs(dy)) {
+        if (['IDLE', 'SPEAKING', 'THINKING', 'LISTENING', 'NIGHT_GUARDIAN'].includes(mode)) {
+          if (dx > 0) {
+            const next = (modeIndex - 1 + 3) % 3;
+            setModeIndex(next);
+            speak(next === 0 ? "热闹模式" : next === 1 ? "安静模式" : "守护模式");
+          } else {
+            const next = (modeIndex + 1) % 3;
+            setModeIndex(next);
+            speak(next === 0 ? "热闹模式" : next === 1 ? "安静模式" : "守护模式");
+          }
+        }
       }
+      return;
     }
-  };
 
-  const finalizeNightGuardian = async () => {
-    if (!aiRef.current) return;
-    setMode('THINKING');
-    try {
-      const res: any = await generateContentWithTimeout(aiRef.current.models, {
-        model: AI_MODEL_TEXT, contents: `清晨温情问候。`,
-        config: { systemInstruction: `你是守护者。纯中文，完整长句。`, maxOutputTokens: 600 }
-      });
-      setMode('IDLE'); await speak(res.text || "早安，昨晚睡得好吗？");
-    } catch (e) { setMode('IDLE'); speak("早安！我守了您一整夜。"); }
-  };
-
-  const playWelcomeSequence = async () => {
-    isIntroPlayingRef.current = true;
-    const welcomeText = `您好！我是您的触心管家。很高兴为您服务。为了方便您使用，我为您详细介绍一下：第一，单次点击屏幕任何地方，我会为您播报当前的时间、天气、最新的新闻和您的健康建议。第二，长按住屏幕不放直接对我说话，松开手我就能听懂并回答您。如果您说“提醒我明天喝茶”，我会自动为您记在右上角的记事本里。第三，在屏幕上左右滑动，可以切换热闹模式、安静模式或夜间守护模式。第四，如果您遇到紧急情况，快速双击屏幕，我会立刻为您呼叫紧急联系人。右上角还有记事本按钮和测心率按钮。现在，让我们开启精彩的一天吧！`;
-    await speak(welcomeText);
+    const now = Date.now();
+    if (now - interactionRef.current.lastTap < 300) {
+      clearTimeout(interactionRef.current.clickTimer);
+      if (mode === 'EMERGENCY') {
+        setMode('IDLE');
+        setEmergencyCountdown(3);
+        if (emergencyTimerRef.current) clearInterval(emergencyTimerRef.current);
+        speak("已取消紧急呼救。");
+      } else {
+        setMode('EMERGENCY');
+        speak("紧急呼救！双击取消。");
+        setEmergencyCountdown(3);
+        if (emergencyTimerRef.current) clearInterval(emergencyTimerRef.current);
+        emergencyTimerRef.current = setInterval(() => {
+          setEmergencyCountdown(prev => {
+            if (prev <= 1) {
+              if (emergencyTimerRef.current) clearInterval(emergencyTimerRef.current);
+              handleDial();
+              return 0;
+            }
+            return prev - 1;
+          });
+        }, 1000);
+      }
+    } else {
+      interactionRef.current.lastTap = now;
+      interactionRef.current.clickTimer = setTimeout(() => {
+        if (mode === 'ONBOARDING') {
+           const p = localStorage.getItem(STORAGE_KEYS.PROFILE);
+           if (p) {
+               setProfile(JSON.parse(p));
+               setMode('IDLE');
+               playWelcomeSequence(JSON.parse(p));
+           } else {
+               setMode('PROFILING');
+           }
+        } else if (['IDLE', 'SPEAKING', 'THINKING', 'LISTENING', 'NIGHT_GUARDIAN'].includes(mode)) {
+            // 单机简报：先设置状态，再调用异步函数，确保UI立即响应
+            setMode('THINKING');
+            handleAIAction('', true);
+        }
+      }, 250);
+    }
   };
 
   return (
@@ -631,9 +1005,8 @@ const TouchSoul: React.FC = () => {
       onPointerMove={(e) => {
         const dx = Math.abs(e.clientX - interactionRef.current.startPos.x);
         const dy = Math.abs(e.clientY - interactionRef.current.startPos.y);
-        if (dx > 12 || dy > 12) {
+        if (dx > 20 || dy > 20) {
           interactionRef.current.isMoving = true;
-          // 关键修复：一旦滑动，立即清除长按计时器，防止触发语音识别
           if (interactionRef.current.longPressTimer) {
             clearTimeout(interactionRef.current.longPressTimer);
             interactionRef.current.longPressTimer = null;
@@ -644,7 +1017,21 @@ const TouchSoul: React.FC = () => {
     >
       <div className={`absolute inset-0 transition-opacity duration-[3s] pointer-events-none opacity-30 blur-[120px] ${modeIndex === 2 ? 'bg-indigo-900' : modeIndex === 0 ? 'bg-rose-800' : 'bg-teal-900'}`} />
       <div className={`fixed inset-0 bg-black pointer-events-none z-[50] transition-opacity duration-[5000ms] ${isNightDimmed && modeIndex === 2 ? 'opacity-[0.98]' : 'opacity-0'}`} />
+      
+      {/* 隐藏的文件上传入口 */}
+      <input 
+        type="file" 
+        ref={fileInputRef} 
+        className="hidden" 
+        accept="image/*" 
+        onChange={(e) => {
+          if (e.target.files && e.target.files[0]) {
+            handleImageAnalysis(e.target.files[0]);
+          }
+        }}
+      />
 
+      {/* 主界面 */}
       {['IDLE', 'SPEAKING', 'THINKING', 'LISTENING', 'EMERGENCY', 'NIGHT_GUARDIAN'].includes(mode) && (
         <>
           {modeIndex !== 2 && (
@@ -656,6 +1043,7 @@ const TouchSoul: React.FC = () => {
               </div>
               <div className="w-14 h-14 bg-red-600/20 backdrop-blur-3xl border border-red-500/40 rounded-2xl flex flex-col items-center justify-center gap-0.5 shadow-xl active:scale-90 transition-transform cursor-pointer" onClick={(e) => { e.stopPropagation(); startHeartRateMeasure(); }}><span className="text-xl">❤️</span><span className="text-white text-[9px] font-black">测心率</span></div>
               <div className="w-14 h-14 bg-white/10 backdrop-blur-3xl border border-white/20 rounded-2xl flex flex-col items-center justify-center gap-0.5 shadow-xl active:scale-90 transition-transform cursor-pointer" onClick={(e) => { e.stopPropagation(); setIsNightDimmed(false); setMode('SETTINGS'); }}><span className="text-xl">⚙️</span><span className="text-white text-[9px] font-black tracking-tighter">设置</span></div>
+              <div className="w-14 h-14 bg-white/10 backdrop-blur-3xl border border-white/20 rounded-2xl flex flex-col items-center justify-center gap-0.5 shadow-xl active:scale-90 transition-transform cursor-pointer" onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}><span className="text-xl">📷</span><span className="text-white text-[9px] font-black tracking-tighter">识图</span></div>
             </div>
           )}
           <header className={`h-[10%] w-full flex items-center justify-center transition-opacity z-[60] ${isNightDimmed ? 'opacity-10' : 'opacity-30'}`}><h2 className="text-white text-2xl font-black tracking-[0.8em] uppercase pl-[0.8em]">触心陪伴</h2></header>
@@ -681,54 +1069,102 @@ const TouchSoul: React.FC = () => {
         </>
       )}
 
-      {mode === 'HEART_RATE' && (
-        <div className="fixed inset-0 bg-black z-[1001] flex flex-col items-center justify-center p-6 animate-fade-in no-trigger overflow-y-auto">
-          <button onClick={() => { setIsMeasuring(false); const s = videoRef.current?.srcObject as MediaStream; if(s) s.getTracks().forEach(t => t.stop()); setMode('IDLE'); }} className="no-trigger fixed top-8 right-8 w-16 h-16 bg-white/10 rounded-full flex items-center justify-center text-white text-4xl active:scale-90 z-[1002]">&times;</button>
-          <video ref={videoRef} className="hidden" playsInline muted /><canvas ref={canvasRef} className="hidden" width="32" height="32" />
-          <div className="flex flex-col items-center text-center w-full max-w-sm">
-            <h3 className="mb-2 text-white/60 text-2xl font-black underline decoration-red-500 underline-offset-8">核心原理：PPG光电测量</h3>
-            <p className="mb-8 text-white/30 text-lg font-bold px-4">闪光灯照亮指尖，摄像头捕捉血流变化。</p>
-            <div className="relative" style={{ transform: `scale(${isMeasuring ? heartScaleRef.current : 1})`, transition: 'transform 0.1s linear' }}><span className={`text-[8rem] sm:text-[10rem] ${isMeasuring ? 'text-red-500 drop-shadow-[0_0_40px_rgba(239,68,68,0.4)]' : 'text-white/10'}`}>❤️</span></div>
-            <div className="mt-6 flex items-baseline"><span className="text-7xl font-black text-white">{realtimeBpm || '--'}</span><span className="text-2xl text-white/40 ml-2 font-bold uppercase">Bpm</span></div>
-            <div className="mt-8 h-20 flex items-center justify-center w-full">{isMeasuring ? <p className="text-2xl text-orange-400 font-bold animate-pulse">测量中，请稳住手指...</p> : <p className="text-xl text-white font-medium px-4">{heartResult || "请将手指按住后置摄像头"}</p>}</div>
-            {!isMeasuring && <button onClick={() => setMode('IDLE')} className="mt-8 px-12 py-5 bg-white/10 text-white rounded-2xl text-2xl font-black border border-white/10 shadow-lg">完成返回</button>}
-          </div>
-        </div>
-      )}
-
+      {/* 记事本界面 */}
       {mode === 'CALENDAR' && (
-        <div className="fixed inset-0 bg-[#050505] z-[1001] flex flex-col p-6 animate-fade-in no-trigger safe-bottom overflow-hidden">
-          <div className="flex justify-between items-center mb-6 shrink-0"><div className="min-w-0"><h2 className="text-4xl font-black text-white tracking-tight">我的安排</h2><p className="text-white/40 text-sm font-bold mt-1">标记已完成任务</p></div><div className="flex gap-4 shrink-0"><button onClick={() => { setMemoInput({time:'', content:''}); setMode('MEMO_FORM'); }} className="no-trigger w-14 h-14 bg-rose-600 rounded-2xl text-white text-3xl font-bold shadow-xl active:scale-90 flex items-center justify-center">+</button><button onClick={() => setMode('IDLE')} className="no-trigger w-14 h-14 bg-white/10 rounded-2xl text-white text-3xl border border-white/10 flex items-center justify-center">&times;</button></div></div>
-          <div className="flex-1 overflow-y-auto custom-scroll space-y-5 pb-20 min-h-0">
-            {memos.length === 0 ? ( <div className="h-48 flex flex-col items-center justify-center text-white/5"><p className="text-3xl font-black">暂时没有记事</p></div> ) : memos.map(memo => (
-              <div key={memo.id} className={`bg-white/[0.04] border ${memo.completed ? 'border-emerald-500/40 bg-emerald-500/5' : 'border-white/10'} p-5 rounded-[2rem] flex items-start gap-5 shadow-xl`}>
-                <div className={`w-14 h-14 shrink-0 rounded-2xl border flex items-center justify-center transition-colors ${memo.completed ? 'bg-emerald-600 border-emerald-400' : 'bg-rose-600 border-rose-400'}`}><span className="text-xl font-black text-white">记</span></div>
-                <div className="flex-1 min-w-0">
-                  <div className={`px-3 py-1 rounded-lg text-xs font-black mb-2 inline-block shadow-inner ${memo.completed ? 'bg-emerald-500/20 text-emerald-400' : 'bg-white/10 text-orange-400'}`}>{memo.time}</div>
-                  <h3 className={`text-xl font-bold leading-tight break-words ${memo.completed ? 'text-white/30 line-through' : 'text-white'}`}>{memo.title}</h3>
-                  <div className="flex gap-4 mt-5"><button onClick={() => { const up = memos.map(m => m.id === memo.id ? { ...m, completed: !m.completed } : m); setMemos(up); localStorage.setItem(STORAGE_KEYS.MEMOS, JSON.stringify(up)); }} className={`flex-1 py-3 font-bold rounded-xl text-base shadow-md ${memo.completed ? 'bg-emerald-700/40 text-white/50' : 'bg-emerald-600 text-white'}`}>{memo.completed ? '还原' : '完成'}</button><button onClick={() => { const up = memos.filter(m => m.id !== memo.id); setMemos(up); localStorage.setItem(STORAGE_KEYS.MEMOS, JSON.stringify(up)); }} className="px-5 py-3 bg-red-600/10 text-red-500 font-bold rounded-xl text-base border border-red-500/20">删除</button></div>
-                </div>
-              </div>
-            ))}
+        <div className="fixed inset-0 bg-black/95 z-[1001] flex items-center justify-center p-6 animate-fade-in overflow-y-auto no-trigger">
+          <div className="bg-[#1a1a1a] border border-white/10 p-8 rounded-[3rem] w-full max-w-sm shadow-4xl my-auto min-h-[60vh] flex flex-col">
+            <h2 className="text-3xl font-black text-rose-500 mb-8 text-center sticky top-0 bg-[#1a1a1a] pb-4 border-b border-white/5">我的记事本</h2>
+            <div className="flex-grow space-y-4 overflow-y-auto custom-scroll pr-2">
+              {memos.length === 0 ? (
+                <div className="text-white/30 text-center py-10 font-bold">暂无事项<br/><span className="text-sm font-normal">长按屏幕告诉我"提醒我..."</span></div>
+              ) : (
+                memos.map(memo => (
+                  <div key={memo.id} className="bg-white/5 p-4 rounded-2xl flex items-start gap-4 border border-white/5">
+                    <div onClick={() => {
+                        const newMemos = memos.map(m => m.id === memo.id ? {...m, completed: !m.completed} : m);
+                        setMemos(newMemos);
+                        localStorage.setItem(STORAGE_KEYS.MEMOS, JSON.stringify(newMemos));
+                    }} className={`w-6 h-6 rounded-full border-2 flex items-center justify-center mt-1 flex-shrink-0 ${memo.completed ? 'bg-green-500 border-green-500' : 'border-white/30'}`}>
+                        {memo.completed && <span className="text-white text-xs">✓</span>}
+                    </div>
+                    <div className={memo.completed ? 'opacity-30 line-through' : ''}>
+                      <div className="text-orange-400 text-sm font-black mb-1">{memo.time}</div>
+                      <div className="text-white font-bold text-lg leading-snug">{memo.title}</div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-4 mt-6">
+                <button onClick={() => setMode('IDLE')} className="py-4 bg-white/10 text-white rounded-2xl font-black text-lg active:scale-95 transition-transform">返回</button>
+                <button onClick={() => setMode('MEMO_FORM')} className="py-4 bg-orange-600 text-white rounded-2xl font-black text-lg active:scale-95 transition-transform">添加事项</button>
+            </div>
           </div>
         </div>
       )}
 
+      {/* 手动添加记事界面 */}
       {mode === 'MEMO_FORM' && (
-        <div className="fixed inset-0 bg-[#0a0a0a] z-[1200] flex flex-col p-6 animate-fade-in no-trigger safe-bottom">
-          <div className="max-w-md mx-auto w-full flex flex-col h-full overflow-hidden"><h2 className="text-3xl font-black text-orange-500 mb-6 text-center shrink-0">添加新记事</h2><div className="space-y-6 flex-1 overflow-y-auto pr-2 custom-scroll min-h-0"><div className="flex flex-col gap-2"><label className="text-white/50 text-[10px] font-black uppercase tracking-widest">提醒时间</label><input type="text" value={memoInput.time} onChange={(e) => setMemoInput({...memoInput, time: e.target.value})} className="w-full bg-white/5 border-2 border-white/10 p-4 rounded-xl text-white outline-none text-lg font-bold focus:border-orange-500/50 transition-colors" placeholder="如: 明早八点" /></div><div className="flex flex-col gap-2"><label className="text-white/50 text-[10px] font-black uppercase tracking-widest">具体内容</label><textarea value={memoInput.content} onChange={(e) => setMemoInput({...memoInput, content: e.target.value})} className="w-full bg-white/5 border-2 border-white/10 p-4 rounded-xl text-white outline-none text-lg font-bold h-40 focus:border-orange-500/50 transition-colors resize-none" placeholder="记点什么？" /></div></div><div className="grid grid-cols-2 gap-4 pt-6 shrink-0"><button onClick={() => setMode('CALENDAR')} className="py-5 bg-white/5 text-white/40 rounded-2xl text-lg font-black active:scale-95">取消</button><button onClick={() => { if(!memoInput.time || !memoInput.content) return; let up = [{ id: Date.now().toString(), title: memoInput.content.substring(0, 15), time: memoInput.time, originalText: memoInput.content, timestamp: Date.now(), completed: false }, ...memos]; setMemos(up); localStorage.setItem(STORAGE_KEYS.MEMOS, JSON.stringify(up)); setMode('CALENDAR'); }} className="py-5 bg-orange-600 text-white rounded-2xl text-lg font-black shadow-xl active:scale-95">保存记事</button></div></div>
+        <div className="fixed inset-0 bg-black/95 z-[1050] flex items-center justify-center p-6 animate-fade-in no-trigger">
+          <div className="bg-[#1a1a1a] border border-white/10 p-8 rounded-[3rem] w-full max-w-sm shadow-4xl space-y-6">
+            <h2 className="text-3xl font-black text-orange-500 text-center">添加事项</h2>
+            <input type="text" value={memoInput.time} onChange={e => setMemoInput({...memoInput, time: e.target.value})} className="w-full bg-white/5 p-4 rounded-xl text-white outline-none font-bold text-lg border-2 border-transparent focus:border-orange-500/50" placeholder="时间 (如: 明早8点)" />
+            <textarea value={memoInput.content} onChange={e => setMemoInput({...memoInput, content: e.target.value})} className="w-full bg-white/5 p-4 rounded-xl text-white outline-none h-32 text-lg font-bold border-2 border-transparent focus:border-orange-500/50" placeholder="要做什么..." />
+            <div className="grid grid-cols-2 gap-4">
+              <button onClick={() => setMode('CALENDAR')} className="py-4 bg-white/10 text-white/50 rounded-xl font-black text-lg">取消</button>
+              <button onClick={saveMemo} className="py-4 bg-orange-600 text-white rounded-xl font-black text-lg">保存</button>
+            </div>
+          </div>
         </div>
       )}
 
+      {/* 心率测量界面 */}
+      {mode === 'HEART_RATE' && (
+         <div className="fixed inset-0 bg-black z-[1200] flex flex-col items-center justify-center animate-fade-in no-trigger">
+            {/* 恢复摄像头预览，辅助用户对准，但加模糊遮罩提示这是测量 */}
+            <div className="relative w-32 h-32 rounded-full overflow-hidden border-4 border-white/10 mb-6 bg-black">
+                <video ref={videoRef} className="w-full h-full object-cover opacity-60" playsInline muted autoPlay />
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                    <span className="text-red-500 text-2xl animate-pulse">❤️</span>
+                </div>
+            </div>
+            <canvas ref={canvasRef} width="32" height="32" className="hidden" />
+            <div className="relative w-56 h-56 rounded-full border-4 border-red-900/30 flex items-center justify-center mb-8">
+                {/* 模拟心跳波纹 */}
+                <div className="absolute inset-0 border-2 border-red-500/20 rounded-full animate-ping" />
+                <div className="absolute inset-0 border-2 border-red-500/10 rounded-full animate-ping" style={{ animationDelay: '0.5s' }} />
+                <div className="w-48 h-48 bg-gradient-to-br from-red-600 to-red-800 rounded-full animate-pulse shadow-[0_0_60px_#b91c1c] flex flex-col items-center justify-center transition-transform duration-200" style={{ transform: `scale(${heartScaleRef.current})` }}>
+                    <span className="text-7xl font-black text-white tracking-tighter">{realtimeBpm > 0 ? realtimeBpm : "--"}</span>
+                    <span className="text-red-200 text-xs font-bold mt-2 uppercase tracking-widest">BPM</span>
+                </div>
+            </div>
+            <p className="text-white/90 text-xl font-bold mb-2 text-center px-8">{heartResult || "请将手指完全覆盖摄像头"}</p>
+            <p className="text-white/40 text-sm font-medium mb-12 bg-white/5 px-4 py-1 rounded-full">请保持静止，开启闪光灯效果更佳</p>
+            <button onClick={() => { setIsMeasuring(false); stopCurrentSpeech(); if(videoRef.current?.srcObject) (videoRef.current.srcObject as MediaStream).getTracks().forEach(t=>t.stop()); setMode('IDLE'); }} className="px-12 py-5 bg-white/10 rounded-full text-white font-black text-lg active:scale-95 transition-transform border border-white/5">取消测量</button>
+         </div>
+      )}
+
+      {/* 设置界面 */}
       {mode === 'SETTINGS' && (
         <div className="fixed inset-0 bg-black/95 z-[1001] flex items-center justify-center p-6 animate-fade-in overflow-y-auto no-trigger">
-          <div className="bg-[#1a1a1a] border border-white/10 p-8 rounded-[3rem] w-full max-w-sm shadow-4xl my-auto"><h2 className="text-3xl font-black text-rose-500 mb-8 text-center">偏好与联系人</h2><div className="mb-6"><label className="text-white/50 text-[10px] font-black block mb-4 uppercase tracking-widest">性格表达</label><div className="grid grid-cols-2 gap-3">{STYLE_PRESETS.map(s => (<button key={s.id} onClick={() => { const up = { ...profile!, voiceStyle: s.id }; setProfile(up); speak("我已经准备好用这种新风格为您服务了。"); }} className={`py-4 rounded-xl text-xs font-black border-2 transition-all ${profile?.voiceStyle === s.id ? 'bg-cyan-600 border-cyan-400 text-white' : 'bg-white/5 border-white/5 text-white/50'}`}>{s.name}</button>))}</div></div><div className="mb-8"><label className="text-white/50 text-[10px] font-black block mb-4 uppercase tracking-widest">声音音色</label><div className="grid grid-cols-2 gap-3">{VOICE_PRESETS.map(v => (<button key={v.id} onClick={() => { const up = { ...profile!, voice: v.id }; setProfile(up); speak(`新声音设置好了。`, v.id); }} className={`py-4 rounded-xl text-xs font-black border-2 transition-all ${profile?.voice === v.id ? 'bg-orange-600 border-orange-400 text-white' : 'bg-white/5 border-white/5 text-white/50'}`}>{v.name}</button>))}</div></div><div className="mb-8 space-y-4"><label className="text-white/50 text-[10px] font-black block uppercase tracking-widest">紧急联系人</label><input type="text" value={settingsInput.name} onChange={(e) => setSettingsInput({...settingsInput, name: e.target.value})} className="w-full bg-white/5 p-4 rounded-xl text-white outline-none text-base border border-white/5" placeholder="称呼 (如: 儿子)" /><input type="tel" value={settingsInput.phone} onChange={(e) => setSettingsInput({...settingsInput, phone: e.target.value})} className="w-full bg-white/5 p-4 rounded-xl text-white outline-none text-base border border-white/5" placeholder="号码" /></div><div className="grid grid-cols-2 gap-4"><button onClick={() => setMode('IDLE')} className="py-4 bg-white/5 text-white/30 rounded-xl font-black">取消</button><button onClick={() => { if(!settingsInput.name || settingsInput.phone.length < 5) return; setContact(settingsInput); localStorage.setItem(STORAGE_KEYS.CONTACT, JSON.stringify(settingsInput)); setMode('IDLE'); speak("保存成功。"); }} className="py-4 bg-rose-600 text-white rounded-xl font-black">保存</button></div></div>
+          <div className="bg-[#1a1a1a] border border-white/10 p-8 rounded-[3rem] w-full max-w-sm shadow-4xl my-auto"><h2 className="text-3xl font-black text-rose-500 mb-8 text-center">偏好与联系人</h2><div className="mb-6"><label className="text-white/50 text-[10px] font-black block mb-4 uppercase tracking-widest">性格表达</label><div className="grid grid-cols-2 gap-3">{STYLE_PRESETS.map(s => (<button key={s.id} onClick={() => { const up = { ...profile!, voiceStyle: s.id }; setProfile(up); const currentVoice = profile?.voice || 'Kore'; speak("我已经准备好用这种新风格为您服务了。", currentVoice, s.instruction); }} className={`py-4 rounded-xl text-xs font-black border-2 transition-all ${profile?.voiceStyle === s.id ? 'bg-cyan-600 border-cyan-400 text-white' : 'bg-white/5 border-white/5 text-white/50'}`}>{s.name}</button>))}</div></div><div className="mb-8"><label className="text-white/50 text-[10px] font-black block mb-4 uppercase tracking-widest">声音音色</label><div className="grid grid-cols-2 gap-3">{VOICE_PRESETS.map(v => (<button key={v.id} onClick={() => { const up = { ...profile!, voice: v.id }; setProfile(up); const currentStyle = STYLE_PRESETS.find(s => s.id === (profile?.voiceStyle || 'warm'))?.instruction; speak(`新声音设置好了。`, v.id, currentStyle); }} className={`py-4 rounded-xl text-xs font-black border-2 transition-all ${profile?.voice === v.id ? 'bg-orange-600 border-orange-400 text-white' : 'bg-white/5 border-white/5 text-white/50'}`}>{v.name}</button>))}</div></div><div className="mb-8 space-y-4"><label className="text-white/50 text-[10px] font-black block uppercase tracking-widest">紧急联系人</label><input type="text" value={settingsInput.name} onChange={(e) => setSettingsInput({...settingsInput, name: e.target.value})} className="w-full bg-white/5 p-4 rounded-xl text-white outline-none text-base border border-white/5" placeholder="称呼 (如: 儿子)" /><input type="tel" value={settingsInput.phone} onChange={(e) => setSettingsInput({...settingsInput, phone: e.target.value})} className="w-full bg-white/5 p-4 rounded-xl text-white outline-none text-base border border-white/5" placeholder="号码" /></div><div className="grid grid-cols-2 gap-4"><button onClick={() => setMode('IDLE')} className="py-4 bg-white/5 text-white/30 rounded-xl font-black">取消</button><button onClick={() => { if(!settingsInput.name || settingsInput.phone.length < 5) return; setContact(settingsInput); localStorage.setItem(STORAGE_KEYS.CONTACT, JSON.stringify(settingsInput)); setMode('IDLE'); speak("保存成功。"); }} className="py-4 bg-rose-600 text-white rounded-xl font-black">保存</button></div></div>
         </div>
       )}
 
       {mode === 'PROFILING' && (
         <div className="fixed inset-0 bg-black/98 z-[1100] flex items-center justify-center p-6 animate-fade-in no-trigger overflow-y-auto">
-          <div className="bg-[#1a1a1a] border border-white/10 p-8 rounded-[3.5rem] w-full max-w-sm shadow-4xl text-center space-y-5 my-auto"><h2 className="text-4xl font-black text-orange-500 mb-6">个人信息登记</h2><select value={profileInput.gender} onChange={(e) => setProfileInput({...profileInput, gender: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white outline-none text-xl"><option value="">您的性别</option><option value="男">爷爷/男</option><option value="女">奶奶/女</option></select><input type="number" value={profileInput.age} onChange={(e) => setProfileInput({...profileInput, age: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white outline-none text-xl" placeholder="您的年龄" /><select value={profileInput.family} onChange={(e) => setProfileInput({...profileInput, family: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white outline-none text-xl"><option value="">子女情况</option><option value="有儿子">有儿子</option><option value="有女儿">有女儿</option><option value="都有">儿女双全</option><option value="无">暂无子女</option></select><textarea value={profileInput.health} onChange={(e) => setProfileInput({...profileInput, health: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white h-36 outline-none text-xl" placeholder="您的健康关注点" /><button onClick={async () => { if(!profileInput.gender || !profileInput.age || !profileInput.family) return; const up = { ...profileInput, voice: 'Kore', voiceStyle: 'warm' }; await initAudioEngine(); setProfile(up); localStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(up)); setMode('IDLE'); playWelcomeSequence(); }} className="w-full py-6 bg-orange-600 text-white rounded-2xl text-2xl font-black mt-4 active:scale-95 transition-all">开启专属陪伴</button></div>
+          <div className="bg-[#1a1a1a] border border-white/10 p-8 rounded-[3.5rem] w-full max-w-sm shadow-4xl text-center space-y-5 my-auto"><h2 className="text-4xl font-black text-orange-500 mb-6">个人信息登记</h2><select value={profileInput.gender} onChange={(e) => setProfileInput({...profileInput, gender: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white outline-none text-xl"><option value="">您的性别</option><option value="男">爷爷/男</option><option value="女">奶奶/女</option></select><input type="number" value={profileInput.age} onChange={(e) => setProfileInput({...profileInput, age: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white outline-none text-xl" placeholder="您的年龄" /><select value={profileInput.family} onChange={(e) => setProfileInput({...profileInput, family: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white outline-none text-xl"><option value="">子女情况</option><option value="有儿子">有儿子</option><option value="有女儿">有女儿</option><option value="都有">儿女双全</option><option value="无">暂无子女</option></select><textarea value={profileInput.health} onChange={(e) => setProfileInput({...profileInput, health: e.target.value})} className="w-full bg-[#333] border-2 border-white/5 p-5 rounded-2xl text-white h-36 outline-none text-xl" placeholder="您的健康关注点" /><button onClick={async () => { if(!profileInput.gender || !profileInput.age || !profileInput.family) return; const up = { ...profileInput, voice: 'Kore', voiceStyle: 'warm' }; 
+            // 修复开场白失效问题：显式等待音频初始化完成
+            try {
+              await initAudioEngine(); 
+              setProfile(up); 
+              localStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(up)); 
+              // 立即切换模式
+              setMode('IDLE'); 
+              // 关键修复：将最新的 Profile 直接传给播放函数，避免 State 异步更新导致的问题
+              await playWelcomeSequence(up);
+            } catch(e) { console.error(e); }
+          }} className="w-full py-6 bg-orange-600 text-white rounded-2xl text-2xl font-black mt-4 active:scale-95 transition-all">开启专属陪伴</button></div>
         </div>
       )}
 
